@@ -8,15 +8,17 @@
 //!   (user from server setting `username`, default `root`).
 //! * Plesk, REST API key, header `X-API-Key`.
 //! * DirectAdmin, login key; HTTP Basic `<username>:<key>`, `?json=yes`.
-//! * CyberPanel, admin password; JSON `adminUser`/`adminPass`.
+//! * CyberPanel, admin password; JSON `adminUser`/`adminPass`. Client SSO uses
+//!   an optional `sso_url` template, else the panel base URL (CyberPanel has no
+//!   one-time session token API; WHMCS used a password form POST to `/api/loginAPI`).
 //! * HestiaCP, `access_key:secret_key` hash, form API with `returncode`.
 //! * ISPConfig, remote user password; JSON remote API with session login.
 use pelty_provisioning::http::call_raw;
 use pelty_provisioning::http::Method;
 use pelty_provisioning::util::{domain, gen_password, md, short_username, str_or};
 use pelty_provisioning::{
-    cfg_str, fld, BoxFuture, Created, FieldSpec, ModuleInfo, ProvisionError, ProvisionResult,
-    ProvisioningModule, ServerConn, ServiceCtx,
+    cfg_str, fld, remote_id, BoxFuture, Created, FieldSpec, ModuleInfo, ProvisionError,
+    ProvisionResult, ProvisioningModule, ServerConn, ServiceCtx,
 };
 use serde_json::{json, Value};
 
@@ -95,7 +97,28 @@ impl ProvisioningModule for CyberPanel {
     }
 
     fn custom_actions(&self) -> &'static [&'static str] {
-        &[]
+        &["login"]
+    }
+
+    fn custom<'a>(
+        &'a self,
+        server: &'a ServerConn,
+        svc: &'a ServiceCtx,
+        action: &'a str,
+        _params: &'a Value,
+    ) -> BoxFuture<'a, ProvisionResult<Value>> {
+        Box::pin(async move {
+            match action {
+                // CyberPanel has no one-time session API; staff "login" opens the panel.
+                "login" => {
+                    let _ = remote_id(svc)?;
+                    Ok(json!({
+                        "url": format!("{}/", server.base_url.trim_end_matches('/'))
+                    }))
+                }
+                _ => Err(ProvisionError::Config(format!("unknown action {action}"))),
+            }
+        })
     }
 
     fn test_connection<'a>(&'a self, server: &'a ServerConn) -> BoxFuture<'a, ProvisionResult<()>> {
@@ -208,6 +231,18 @@ impl ProvisioningModule for CyberPanel {
         svc: &'a ServiceCtx,
         token: &'a str,
     ) -> BoxFuture<'a, ProvisionResult<Option<String>>> {
-        Box::pin(async move { Ok(pelty_provisioning::sso::template_url(server, svc, token)) })
+        Box::pin(async move {
+            // Prefer a configured consume template (WHMCS ClientArea used a
+            // password form POST to /api/loginAPI; Pelty SSO needs a GET URL).
+            if let Some(u) = pelty_provisioning::sso::template_url(server, svc, token) {
+                return Ok(Some(u));
+            }
+            // Require a linked account, then send the client to the panel login.
+            let _ = remote_id(svc)?;
+            Ok(Some(format!(
+                "{}/",
+                server.base_url.trim_end_matches('/')
+            )))
+        })
     }
 }
